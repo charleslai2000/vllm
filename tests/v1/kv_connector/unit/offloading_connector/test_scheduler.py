@@ -23,6 +23,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler,
     RequestOffloadState,
+    SchedulerOffloadConfig,
     is_store_reachable_swa_chunk,
 )
 from vllm.v1.core.kv_cache_utils import BlockHash
@@ -3204,3 +3205,104 @@ def test_request_finished_mixed_full_attn_and_sliding_window(
     # Verify fence is empty after full lifecycle (cleanup happened).
     assert runner.connector_scheduler._block_id_to_pending_jobs == {}
     assert len(runner.connector_scheduler._jobs) == 0
+
+
+class TestMaximalPrefixLookup:
+    """Direct unit tests for the S2 partial-hit scan semantics."""
+
+    @staticmethod
+    def _make_scheduler(lookup_results, pool_size: int = 57):
+        scheduler = OffloadingConnectorScheduler.__new__(
+            OffloadingConnectorScheduler
+        )
+        scheduler.config = SchedulerOffloadConfig(
+            kv_group_configs=(),
+            blocks_per_chunk=1,
+            num_workers=1,
+            offload_prompt_only=False,
+            promotion_pool_size=pool_size,
+        )
+        manager = MagicMock()
+        manager.lookup.side_effect = lookup_results
+        scheduler.manager = manager
+        scheduler._events_tracker = MagicMock()
+        return scheduler
+
+    def _lookup(self, keys, results, pool_size=57):
+        scheduler = self._make_scheduler(results, pool_size=pool_size)
+        result = scheduler._maximal_prefix_lookup(
+            keys,
+            ReqContext(req_id="r0"),
+            SimpleNamespace(request_id="r0"),
+            SimpleNamespace(),
+            0,
+        )
+        return result, scheduler.manager.lookup.call_count
+
+    def test_all_hits_return_full_count(self):
+        keys = to_keys(list(range(5)))
+        result, call_count = self._lookup(keys, [LookupResult.HIT] * 5)
+        assert result == 5
+        assert call_count == 5
+
+    def test_partial_hit_converges_at_first_tail_non_hit(self):
+        """S2: [HIT x3, RETRY x7] -> 3 (partial answer); a tail RETRY must
+        not suppress the answer, and warmup scans up to pool_size more keys
+        (results not counted)."""
+        keys = to_keys(list(range(10)))
+        result, call_count = self._lookup(
+            keys,
+            [LookupResult.HIT] * 3 + [LookupResult.RETRY] * 7,
+            pool_size=4,
+        )
+        assert result == 3
+        # 3 head hits + 1 breakpoint + 4 warmup lookups.
+        assert call_count == 8
+
+    def test_tail_hit_pending_converges(self):
+        """S2: a tail HIT_PENDING is not loadable yet, so it ends the run."""
+        keys = to_keys(list(range(6)))
+        result, _ = self._lookup(
+            keys,
+            [LookupResult.HIT] * 2 + [LookupResult.HIT_PENDING]
+            + [LookupResult.HIT] * 3,
+            pool_size=1,
+        )
+        assert result == 2
+
+    def test_warmup_results_do_not_extend_answer(self):
+        """S2: hits past the breakpoint never count toward the answer."""
+        keys = to_keys(list(range(10)))
+        result, _ = self._lookup(
+            keys,
+            [LookupResult.HIT] * 2 + [LookupResult.MISS]
+            + [LookupResult.HIT] * 7,
+            pool_size=100,
+        )
+        assert result == 2
+
+    def test_head_defer_returns_none_and_scans_everything(self):
+        """S2: while no head chunk is HIT, non-HIT results keep deferring
+        (None) and the scan continues through the whole range."""
+        keys = to_keys(list(range(6)))
+        result, call_count = self._lookup(
+            keys, [LookupResult.RETRY] * 6, pool_size=4
+        )
+        assert result is None
+        assert call_count == 6
+
+    def test_head_hit_pending_defers(self):
+        keys = to_keys(list(range(4)))
+        result, _ = self._lookup(
+            keys,
+            [LookupResult.HIT_PENDING] * 2 + [LookupResult.HIT] * 2,
+        )
+        assert result is None
+
+    def test_head_miss_returns_zero(self):
+        keys = to_keys(list(range(6)))
+        result, call_count = self._lookup(
+            keys, [LookupResult.MISS] + [LookupResult.HIT] * 5
+        )
+        assert result == 0
+        assert call_count == 1

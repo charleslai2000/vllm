@@ -42,6 +42,7 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     RequestOffloadingContext,
     ScheduleEndContext,
+    get_offload_group_idx,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
@@ -59,11 +60,17 @@ logger = init_logger(__name__)
 
 @dataclass
 class PendingPromotion:
-    """Accumulator for blocks awaiting submit_load() for one (tier, request)."""
+    """Accumulator for blocks awaiting submit_load() for one (tier, request).
+
+    Block slots are NOT allocated at queue time (S3a): prepare_write() runs
+    at flush time, so keys only are accumulated here. ``_seen`` deduplicates
+    keys within one step — the scheduler's convergence loop and warmup phase
+    can re-lookup the same key many times.
+    """
 
     req_context: ReqContext
     keys: list[OffloadKey] = field(default_factory=list)
-    block_ids: list[int] = field(default_factory=list)
+    _seen: set[OffloadKey] = field(default_factory=set, repr=False)
 
 
 @dataclass(slots=True)
@@ -121,6 +128,15 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         ``view[b]``.
         """
         return self._kv_memoryview
+
+    def promotion_capacity(self) -> int:
+        """Return the number of blocks a promotion batch can allocate now.
+
+        Free blocks plus currently evictable (ref_cnt == 0) blocks. This is
+        the exact precondition for a successful all-or-nothing
+        prepare_write() of a batch of that size (S3a capacity gate).
+        """
+        return self._get_num_free_blocks() + self._num_evictable_cache_blocks
 
     @override
     def shutdown(self) -> None:
@@ -338,7 +354,11 @@ class TieringOffloadingManager(OffloadingManager):
                     and req_state.secondary_lookup_start_time is None
                 ):
                     req_state.secondary_lookup_start_time = lookup_start
-                return LookupResult.MISS if not promoted else LookupResult.RETRY
+                # S1: a tier reported the block EXISTS — never report MISS
+                # for a promotion that could not start (pool full). MISS
+                # means "in no tier" and zeroes the whole prefix scan;
+                # RETRY lets the scheduler defer and re-queue instead.
+                return LookupResult.RETRY
             if result is LookupResult.RETRY:
                 any_retry = True
 
@@ -386,11 +406,17 @@ class TieringOffloadingManager(OffloadingManager):
         """
         Queue a block for promotion from a secondary tier to the primary tier.
 
-        Allocates space in the primary tier immediately (sets ref_cnt=-1 so
-        subsequent lookups within the same step see the slot as in-flight),
-        then defers the actual submit_load() call to _flush_pending_promotions()
-        so all blocks queued during one engine step are submitted as a single
-        batched job.
+        S3a: no primary slot is allocated here. The block is only added to
+        the per-(tier, request) pending queue; prepare_write()/submit_load()
+        run at flush time in _flush_pending_promotions(). Deferring the
+        allocation to on_schedule_end() (which runs after this step's
+        prepare_load() has pinned the answer blocks) guarantees that the
+        eviction caused by prepare_write() can never displace a block the
+        scan just confirmed as a hit.
+
+        Keys are deduplicated per (tier, request): the scheduler's
+        convergence loop and warmup phase re-lookup the same key within one
+        step.
 
         Args:
             tier: The secondary tier to promote from
@@ -398,55 +424,100 @@ class TieringOffloadingManager(OffloadingManager):
             req_context: Per-request context forwarded to primary.prepare_write().
 
         Returns:
-            True if promotion was initiated, False if primary tier is full.
+            True if the promotion was queued (always, unless a future
+            capacity gate rejects it at queue time).
         """
-        # Allocate space in primary tier for promoted block.
-        # Must happen immediately so primary.lookup() returns None (in-flight)
-        # for this key on any subsequent lookup() call within the same step,
-        # preventing duplicate promotion attempts.
-        primary_write_result = self.primary_tier.prepare_write([key], req_context)
-
-        if primary_write_result is None:
-            # Primary tier is full; caller should treat the block as unavailable
-            # rather than retrying indefinitely.
-            return False
-
-        store_spec = primary_write_result.store_spec
-        assert isinstance(store_spec, CPULoadStoreSpec)
         # Defer submit_load to on_schedule_end(). Group by (tier, request) so
         # each request's blocks are submitted as one batched job per tier.
         tier_pending = self._pending_load_submissions.setdefault(tier, {})
         ctx_id = req_context.req_id
         if ctx_id not in tier_pending:
-            tier_pending[ctx_id] = PendingPromotion(
-                keys=[], block_ids=[], req_context=req_context
-            )
+            tier_pending[ctx_id] = PendingPromotion(req_context=req_context)
         entry = tier_pending[ctx_id]
-        entry.keys.extend(primary_write_result.keys_to_store)
-        entry.block_ids.extend(store_spec.block_ids)
+        if key not in entry._seen:
+            entry._seen.add(key)
+            entry.keys.append(key)
         return True
+
+    def _select_promotion_batch(
+        self, keys: Sequence[OffloadKey], capacity: int
+    ) -> list[OffloadKey]:
+        """Pick a promotion batch from queued keys within a capacity bound.
+
+        ``keys`` are in scan order: group 0's chunks (ascending), then group
+        1's, ... A load spec spans ALL groups' chunks for the same token
+        range, so the promoted batch must cover the same prefix length for
+        every group — otherwise the first group's chunks fill the pool and
+        later groups' heads never get promoted (request stalls). Round-robin
+        by chunk index keeps every group's promoted prefix in lockstep.
+        """
+        if capacity <= 0:
+            return []
+        by_group: dict[int, list[OffloadKey]] = {}
+        for key in keys:
+            by_group.setdefault(get_offload_group_idx(key), []).append(key)
+        batch: list[OffloadKey] = []
+        for chunk_idx in range(max(len(v) for v in by_group.values())):
+            for group_keys in by_group.values():
+                if chunk_idx >= len(group_keys):
+                    continue
+                batch.append(group_keys[chunk_idx])
+                if len(batch) >= capacity:
+                    return batch
+        return batch
 
     def _flush_pending_promotions(self) -> None:
         """Submit one batched submit_load() per (tier, request).
 
         Called from on_schedule_end() at the end of each scheduler step,
-        flushing all promotion requests deferred during lookup().
+        flushing all promotion requests deferred during lookup(). Runs after
+        update_state_after_alloc() has pinned this step's load blocks via
+        prepare_load() (ref_cnt > 0), so the LRU eviction inside
+        prepare_write() can only displace idle residue — never a block the
+        scan just confirmed as a hit (S3a structural fix).
+
+        Allocations are gated by promotion_capacity(): prepare_write() is
+        all-or-nothing, so a batch larger than free+evictable would fail and
+        promote nothing. Batches are truncated to a group-aligned prefix;
+        the over-capacity tail is dropped and re-queued by the next step's
+        scan (promotion progress is guaranteed by the retry loop).
         """
         if not self._pending_load_submissions:
             return
 
+        capacity = self.primary_tier.promotion_capacity()
         for tier, pending_by_ctx in self._pending_load_submissions.items():
             for entry in pending_by_ctx.values():
+                batch = self._select_promotion_batch(entry.keys, capacity)
+                if not batch:
+                    continue
+                primary_write_result = self.primary_tier.prepare_write(
+                    batch, entry.req_context
+                )
+                if primary_write_result is None:
+                    # Pool state changed between the capacity probe and the
+                    # allocation (e.g. protected-list eviction failure);
+                    # drop the batch — the next step's scan re-queues it.
+                    continue
+                # prepare_write filters keys already present in the primary
+                # tier (e.g. queued concurrently by another request); drive
+                # the job off the actually-allocated keys only.
+                keys_to_store = primary_write_result.keys_to_store
+                if not keys_to_store:
+                    continue
+                store_spec = primary_write_result.store_spec
+                assert isinstance(store_spec, CPULoadStoreSpec)
                 job_id = self._next_job_id()
                 job_metadata = JobMetadata(
                     job_id=job_id,
-                    keys=entry.keys,
-                    block_ids=np.array(entry.block_ids, dtype=np.int64),
+                    keys=keys_to_store,
+                    block_ids=np.array(store_spec.block_ids, dtype=np.int64),
                     is_promotion=True,
                     req_context=entry.req_context,
                 )
                 self._transfer_jobs[job_id] = job_metadata
                 tier.submit_load(job_metadata)
+                capacity -= len(keys_to_store)
 
         self._pending_load_submissions.clear()
 

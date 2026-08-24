@@ -164,6 +164,9 @@ class SchedulerOffloadConfig(NamedTuple):
     blocks_per_chunk: int
     num_workers: int
     offload_prompt_only: bool
+    # Number of blocks in the L1 (primary) pool. Bounds the warmup scan
+    # that queues the next promotion batch after a partial-hit breakpoint.
+    promotion_pool_size: int = 0
 
     @classmethod
     def from_spec(
@@ -269,6 +272,9 @@ class SchedulerOffloadConfig(NamedTuple):
             ),
             blocks_per_chunk=spec.blocks_per_chunk,
             offload_prompt_only=spec.offload_prompt_only,
+            # num_blocks is set on CPUOffloadingSpec, the base of every
+            # concrete spec that reaches this scheduler.
+            promotion_pool_size=getattr(spec, "num_blocks", 0),
         )
 
 
@@ -568,30 +574,82 @@ class OffloadingConnectorScheduler:
         start_chunk_idx: int,
     ) -> int | None:
         """Return the number of consecutive offloaded chunks from the start,
-        or None if the backend deferred a lookup."""
+        or None if the backend deferred a lookup.
+
+        Partial-hit semantics (Phase 1 / S2): once at least one head chunk
+        is a confirmed HIT, the answer converges at the first tail chunk
+        that is not a HIT (HIT_PENDING/RETRY/MISS) instead of deferring
+        forever — the remaining prefix is re-prefilled. After the breakpoint
+        the scan keeps calling manager.lookup() to queue the next promotion
+        batch (warmup; results do not count toward the answer, capped at the
+        L1 pool size). While the head is not a HIT yet (hit_count == 0),
+        non-HIT results keep deferring the lookup so the manager can batch
+        up secondary-tier async lookups and queue promotions.
+        """
         hit_count = 0
-        defer_lookup = False
+        defer_head = False
         for local_idx, key in enumerate(keys):
             result = self.manager.lookup(key, req_context)
+            if hit_count > 0:
+                # Tail: the first non-HIT chunk ends the loadable run.
+                if result is not LookupResult.HIT:
+                    self._warmup_promotions(keys, local_idx + 1, req_context)
+                    break
+                self._events_tracker.record_lookup(
+                    req,
+                    group_config,
+                    start_chunk_idx + local_idx,
+                    key,
+                )
+                hit_count += 1
+                continue
             match result:
                 case LookupResult.HIT:
-                    self._events_tracker.record_lookup(
-                        req,
-                        group_config,
-                        start_chunk_idx + local_idx,
-                        key,
-                    )
-                    hit_count += 1
-                case LookupResult.HIT_PENDING:
-                    defer_lookup = True
-                    hit_count += 1
-                case LookupResult.RETRY:
-                    # Don't break: keep scanning to let manager kick off
-                    # async lookups (until a miss is detected).
-                    defer_lookup = True
+                    # The hit_run must stay a contiguous prefix from the
+                    # start of the scanned range: once the head has hit a
+                    # non-HIT (defer_head), the prefix is broken and later
+                    # HITs must not accumulate (they are not loadable as a
+                    # prefix — returning them would pin not-yet-readable
+                    # blocks). Keep scanning to trigger lookups, count
+                    # nothing.
+                    if not defer_head:
+                        self._events_tracker.record_lookup(
+                            req,
+                            group_config,
+                            start_chunk_idx + local_idx,
+                            key,
+                        )
+                        hit_count += 1
+                case LookupResult.HIT_PENDING | LookupResult.RETRY:
+                    # Head not ready; keep scanning to let the manager kick
+                    # off async lookups / queue promotions.
+                    defer_head = True
                 case LookupResult.MISS:
                     break
-        return hit_count if not defer_lookup else None
+        # A deferred head (PENDING/RETRY) means the loadable prefix is not
+        # confirmed yet: keep deferring instead of returning a partial
+        # answer that would pin unreadable blocks.
+        return None if defer_head else hit_count
+
+    def _warmup_promotions(
+        self,
+        keys: Iterable[OffloadKey],
+        start_local_idx: int,
+        req_context: ReqContext,
+    ) -> None:
+        """Queue the next promotion batch after a partial-hit breakpoint.
+
+        Keeps calling manager.lookup() on the remainder of the scanned
+        range so secondary tiers queue promotions for the next flush; the
+        results are deliberately ignored — they must not influence the
+        partial-hit answer. Bounded by the L1 pool size (one pool's worth of
+        keys is all the next flush can accept).
+        """
+        pool_size = self.config.promotion_pool_size
+        for key in islice(
+            keys, start_local_idx, start_local_idx + pool_size
+        ):
+            self.manager.lookup(key, req_context)
 
     def _sliding_window_lookup(
         self,

@@ -519,6 +519,122 @@ class TestTieringOffloadingManager:
         assert len(result.evicted_keys) == 2
         assert len(result.keys_to_store) == 2
 
+    def test_pool_full_promotion_returns_retry_not_miss(self, manager_setup):
+        """S1: a block that exists in a secondary tier is never reported MISS.
+
+        Even when the primary tier has no allocatable capacity, the lookup
+        returns RETRY (promotion queued) — MISS is reserved for "in no tier".
+        Once the pool frees up, the queued promotion is submitted.
+        """
+        # Fill the 5-block primary pool with in-flight (not-yet-completed)
+        # stores: no free blocks, no evictable blocks.
+        blocks = to_keys(range(5))
+        self._start_request()
+        result = self.manager.prepare_store(blocks, _CTX)
+        assert result is not None
+        assert len(result.keys_to_store) == 5
+
+        # A different block exists only in the secondary tier.
+        missing = to_keys([99])[0]
+        self.secondary_tier1.blocks[missing] = True
+        self.secondary_tier1.submit_load = MagicMock(
+            wraps=self.secondary_tier1.submit_load
+        )
+
+        # Lookup must be RETRY (block exists in a tier), never MISS.
+        assert self.manager.lookup(missing, _CTX) is LookupResult.RETRY
+
+        # Flush with zero capacity drops the batch without submitting it.
+        self._simulate_on_schedule_end()
+        self.secondary_tier1.submit_load.assert_not_called()
+
+        # Free the pool: complete the in-flight stores and drain cascades.
+        self.manager.complete_store(blocks, _CTX, success=True)
+        self._simulate_on_schedule_end()
+
+        # Re-queued promotion now lands.
+        assert self.manager.lookup(missing, _CTX) is LookupResult.RETRY
+        self._simulate_on_schedule_end()
+        self.secondary_tier1.submit_load.assert_called_once()
+        job_metadata = self.secondary_tier1.submit_load.call_args.args[0]
+        assert list(job_metadata.keys) == [missing]
+
+    def test_flush_promotes_within_pool_capacity(self, manager_setup):
+        """S3a: the flush promotes at most promotion_capacity() blocks per step.
+
+        The over-capacity tail is dropped and only promoted on a later step
+        once the pool frees up (and the scan re-queues it).
+        """
+        blocks = to_keys(range(7))  # pool holds only 5
+        for block in blocks:
+            self.secondary_tier1.blocks[block] = True
+        self.secondary_tier1.submit_load = MagicMock(
+            wraps=self.secondary_tier1.submit_load
+        )
+
+        for block in blocks:
+            assert self.manager.lookup(block, _CTX) is LookupResult.RETRY
+
+        self._simulate_on_schedule_end()
+        assert self.secondary_tier1.submit_load.call_count == 1
+        first_job = self.secondary_tier1.submit_load.call_args.args[0]
+        assert set(first_job.keys) == set(blocks[:5])
+
+        # Only the over-capacity tail gets re-queued by a fresh scan.
+        for block in blocks[5:]:
+            assert self.manager.lookup(block, _CTX) is LookupResult.RETRY
+        self._simulate_on_schedule_end()
+        assert self.secondary_tier1.submit_load.call_count == 2
+        second_job = self.secondary_tier1.submit_load.call_args.args[0]
+        assert set(second_job.keys) == set(blocks[5:])
+
+    def test_promotion_batch_aligned_across_groups(self, manager_setup):
+        """S3a: a flush batch covers the same chunk prefix for every KV group.
+
+        A load spec spans all groups' chunks for a token range, so promoting
+        one group's chunks ahead of the others would starve later groups and
+        stall multi-group requests. Batch selection round-robins by chunk
+        index across groups.
+        """
+        g0 = [make_offload_key(f"g0_{i}".encode(), 0) for i in range(3)]
+        g1 = [make_offload_key(f"g1_{i}".encode(), 1) for i in range(3)]
+        for block in g0 + g1:
+            self.secondary_tier1.blocks[block] = True
+        self.secondary_tier1.submit_load = MagicMock(
+            wraps=self.secondary_tier1.submit_load
+        )
+
+        for block in g0 + g1:
+            assert self.manager.lookup(block, _CTX) is LookupResult.RETRY
+
+        self._simulate_on_schedule_end()
+        assert self.secondary_tier1.submit_load.call_count == 1
+        job_keys = set(self.secondary_tier1.submit_load.call_args.args[0].keys)
+        # capacity 5 → round-robin by chunk index: both groups' chunks 0..1
+        # plus group 0's chunk 2; group 1's chunk 2 waits for the next step.
+        assert job_keys == {g0[0], g0[1], g0[2], g1[0], g1[1]}
+
+    def test_repeated_lookup_same_step_promotes_once(self, manager_setup):
+        """S3a: repeated lookups of the same key in one step queue one promotion.
+
+        The scheduler's convergence loop and warmup phase re-lookup the same
+        key within a step; the pending queue deduplicates it.
+        """
+        block = to_keys([7])[0]
+        self.secondary_tier1.blocks[block] = True
+        self.secondary_tier1.submit_load = MagicMock(
+            wraps=self.secondary_tier1.submit_load
+        )
+
+        assert self.manager.lookup(block, _CTX) is LookupResult.RETRY
+        assert self.manager.lookup(block, _CTX) is LookupResult.RETRY
+        assert self.manager.lookup(block, _CTX) is LookupResult.RETRY
+
+        self._simulate_on_schedule_end()
+        assert self.secondary_tier1.submit_load.call_count == 1
+        job_metadata = self.secondary_tier1.submit_load.call_args.args[0]
+        assert list(job_metadata.keys) == [block]
+
     def test_touch_propagates_to_all_tiers(self, manager_setup):
         """Test that touch() propagates to all tiers."""
         blocks = to_keys(range(3))
@@ -609,9 +725,10 @@ class TestTieringOffloadingManager:
     def test_lookup_shared_block_no_duplicate_promotion(self, manager_setup):
         """A block looked up by two requests in the same step is promoted once.
 
-        The first lookup initiates promotion (returns None via secondary hit).
-        The second lookup sees ref_cnt=-1 on the primary slot and returns None
-        via the primary in-flight path — without triggering a second promotion.
+        S3a: slots are allocated at flush time, so both requests get RETRY
+        and each queues the block; the flush-time prepare_write() filters
+        the already-allocated key out of the second request's batch, so
+        exactly one submit_load happens (for the first request).
         """
         shared_block = to_keys([0])[0]
         self.secondary_tier1.blocks[shared_block] = True
@@ -626,10 +743,10 @@ class TestTieringOffloadingManager:
         result_a = self.manager.lookup(shared_block, ctx_a)
         result_b = self.manager.lookup(shared_block, ctx_b)
 
-        # First lookup triggers promotion (RETRY), second finds block
-        # already in primary with write in-flight (HIT_PENDING).
+        # Both lookups see "block exists in a secondary tier" (RETRY); the
+        # duplicate is resolved when the flush allocates the slot once.
         assert result_a is LookupResult.RETRY
-        assert result_b is LookupResult.HIT_PENDING
+        assert result_b is LookupResult.RETRY
 
         self._simulate_on_schedule_end()
 
